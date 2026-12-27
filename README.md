@@ -2,7 +2,6 @@
 
 > [!IMPORTANT]
 > **本项目完全由 AI 通过纯 Vibe Coding 生成。作者没有长期维护该项目所需的技术和精力。**
-> 本仓库公开源码供参考，不承诺持续更新、修复问题或及时回复 Issue。
 
 行迹是一款 Windows 桌面工具，方便玩家边玩《原神》边看 B 站攻略。它对比攻略视频与游戏里的小地图，将视频中走过的路线叠加到游戏小地图上。随着你跟上路线，已经走过的轨迹会逐渐消失。
 
@@ -49,10 +48,6 @@
 
     python -m PyInstaller --noconfirm work/GuideEdgeBGI-Next.spec
     python -m PyInstaller --noconfirm work/GuideEdgeBGI-Portable-Next.spec
-
-## 品牌资源
-
-应用名为“行迹（TrailGuide）”。图标源文件位于 outputs/branding/。
 
 ## 已知限制
 
