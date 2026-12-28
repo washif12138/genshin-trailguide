@@ -68,7 +68,7 @@ def test_option_panel_blocks_fast_dialogue_when_f_glyph_is_missed():
     assert actions.choose(hits, DEFAULT_ENABLED, 0.0) is None
 
 
-def test_two_assist_features_default_on_and_each_can_be_disabled():
+def test_pickup_off_by_default_and_each_can_be_configured():
     class Settings:
         values = {}
 
@@ -76,7 +76,7 @@ def test_two_assist_features_default_on_and_each_can_be_disabled():
             return self.values.get(key, default)
 
     cfg = Settings()
-    assert load_enabled(cfg) == ('pickup', 'dialogue_skip')
+    assert load_enabled(cfg) == ('dialogue_skip',)
     cfg.values['assist/pickup'] = 1
     cfg.values['assist/dialogue_skip'] = 0
     assert load_enabled(cfg) == ('pickup',)
@@ -185,3 +185,13 @@ def test_dialogue_sequence_fallback_uses_f_only_after_confirmed_option_click(mon
     assert send_dialogue_sequence(1)
     assert clicks == [dialogue_option_bubbles(frame)[-1]]
     assert keys == [70]
+
+def test_escape_requires_continuous_foreground_hold():
+    hold = assist.EscapeHold()
+    assert not hold.update(10, True, 1)
+    assert not hold.update(10, False, 2)
+    assert not hold.update(10, True, 3)
+    assert not hold.update(None, True, 4.9)
+    assert not hold.update(10, True, 5)
+    assert not hold.update(10, True, 6.99)
+    assert hold.update(10, True, 7)

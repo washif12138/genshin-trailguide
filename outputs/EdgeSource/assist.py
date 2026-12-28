@@ -23,15 +23,28 @@ _BUBBLE=cv.imdecode(np.frombuffer(base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAB8AAAAfCAAAAAA6xUnlAAAB+ElEQVQoFX3Bz0uTcRzA8feHZ097hq1sOJJCFqIQHaoxJGmSDBQjtIv+AQNDvHeRugVCJztEKXbxElFEgYJQ7KIkJCKjs5v4IEgwWz/W2HyefZ9vz9SCxPl6yW32cFCGAx4EakCgBoEagRqBmqRwwPGscFv0jBmquL8K2988ZShDGcpQhqQcHM9K3GqPNJ3FdPlZLm4ur5c5JEmcU70jHZbJP2419/pTmX2SpHW81+QId2lmS+GTZM+9Do6Re7peBuTxaAvH2n0+rwwlWzEasKczKNE0lJ3cUqJpbPplWTSN2ffzojnBo/eiOUFmQjSUVje644C79uValwlkP3feCOOzh0XjLi1UQuk4ZKcJpeOQnauEhvrwlVKicec/EBrqg8wbQncGILNQYeCuCZRSoiH7thAdi4E9W4iOxcCeLURH4vjsYdHg7hTbWvDt/mhuwbe7Hblg4stMiOYEDxdF05g9/lU0DZVevCuLphF3bSqPbMRMjuXuTK0o5MFYhDBHuVWKs4uAJJLpDiww+cuFKuTmlvFJgs7BnghgcaCKb2/pVZ46SYB1ZfBmkP89mVfUSZcHWOH+7otNHAji+/jsO3WSrFKnOHe+PXj6994m6UQQilMrKECSOB77FAcuj14PQm4yj09SDjgeKENxqLX/6qXm4OpM3lD8AW6/xAg56kkDAAAAAElFTkSuQmCC"
 ),np.uint8),cv.IMREAD_GRAYSCALE)
 
-DEFAULT_ENABLED=('pickup','dialogue_skip')
+FEATURES=('pickup','dialogue_skip')
+DEFAULT_ENABLED=('dialogue_skip',)
+
+
+class EscapeHold:
+    def __init__(self):
+        self.start = None
+        self.hwnd = None
+
+    def update(self, hwnd, down, now):
+        if not hwnd or not down or hwnd != self.hwnd:
+            self.hwnd = hwnd
+            self.start = now if hwnd and down else None
+            return False
+        if self.start is None:
+            self.start = now
+        return now - self.start >= 2.0
 
 
 def load_enabled(cfg):
-    """Persist each feature independently, enabling both on first launch."""
-    return tuple(key for key in DEFAULT_ENABLED
-                 if bool(int(cfg.value(f'assist/{key}',1))))
-
-
+    return tuple(key for key in FEATURES
+                 if bool(int(cfg.value(f'assist/{key}',int(key in DEFAULT_ENABLED)))))
 
 
 def foreground():
@@ -242,6 +255,7 @@ def click_dialogue_option(hwnd,frame,point):
     win32api.SetCursorPos(screen)
     try:
         time.sleep(.06)
+        if foreground()!=hwnd or win32api.GetAsyncKeyState(27)&0x8000:return False
         win32api.mouse_event(0x0002,0,0,0,0)
         time.sleep(.14)
         win32api.mouse_event(0x0004,0,0,0,0)
@@ -251,22 +265,22 @@ def click_dialogue_option(hwnd,frame,point):
     return True
 
 
-def send_dialogue_sequence(hwnd,timeout=4.0):
+def send_dialogue_sequence(hwnd,timeout=4.0,cancelled=lambda:False):
     """Keep skipping, click the last option, then use its F prompt if still visible."""
     deadline=time.monotonic()+timeout
     with mss.MSS() as cap:
         while time.monotonic()<deadline:
-            if foreground()!=hwnd:return False
+            if cancelled() or foreground()!=hwnd:return False
             x,y,w,h=bounds(hwnd)
             frame=np.asarray(cap.grab((x,y,x+w,y+h)))
             options=dialogue_option_bubbles(frame)
             if options:
-                if not click_dialogue_option(hwnd,frame,options[-1]):return False
+                if cancelled() or not click_dialogue_option(hwnd,frame,options[-1]):return False
                 # Let the game process the mouse-up and transition. If the
                 # option is still visibly present, confirm it with its own F prompt.
                 verify_until=time.monotonic()+.42
                 while time.monotonic()<verify_until:
-                    if foreground()!=hwnd:return False
+                    if cancelled() or foreground()!=hwnd:return False
                     time.sleep(.08)
                     frame=np.asarray(cap.grab((x,y,x+w,y+h)))
                     if not dialogue_option_bubbles(frame):return True
@@ -288,22 +302,21 @@ class Watch(QThread):
     def run(self):
         try:
             actions=PromptActions()
+            esc=EscapeHold()
             previous=None
             last_block_notice=0.
             with mss.MSS() as cap:
                 while not self.isInterruptionRequested():
                     self.msleep(75)
                     enabled=self.enabled
-                    if not enabled:
-                        previous=None
-                        continue
-                    if win32api.GetAsyncKeyState(27)&0x8000:
+                    hwnd=foreground() if enabled else None
+                    down=bool(hwnd and win32api.GetAsyncKeyState(27)&0x8000)
+                    if esc.update(hwnd,down,time.monotonic()):
                         self.enabled=()
                         self.stopAll.emit()
                         continue
-                    hwnd=foreground()
-                    if not hwnd:
-                        actions.last=None
+                    if not hwnd or down:
+                        previous=None
                         continue
                     if previous!=(hwnd,enabled):
                         actions=PromptActions()
@@ -317,7 +330,10 @@ class Watch(QThread):
                     target=actions.choose(hits,enabled,time.monotonic())
                     if target and self.enabled==enabled and not self.isInterruptionRequested():
                         vk,label=actions.keys[target]
-                        sent=send_dialogue_sequence(hwnd) if target=='dialogue_skip' else send_key(vk,hwnd)
+                        def cancelled():
+                            return (self.isInterruptionRequested() or self.enabled!=enabled
+                                    or bool(win32api.GetAsyncKeyState(27)&0x8000))
+                        sent=send_dialogue_sequence(hwnd,cancelled=cancelled) if target=='dialogue_skip' else send_key(vk,hwnd)
                         if sent:
                             actions.sent(target,time.monotonic())
                             self.status.emit(label+time.strftime('  %H:%M:%S'))
@@ -332,10 +348,11 @@ class Watch(QThread):
 class Assist(QWidget):
     def __init__(self,cfg):
         super().__init__()
+        self.cfg=cfg
         self.watch=Watch(self)
         self.switches={}
         root=QVBoxLayout(self)
-        root.addWidget(QLabel('仅在原神前台检查固定提示区域。自动拾取和快速对话组合操作默认开启，可逐项关闭。'))
+        root.addWidget(QLabel('仅在原神前台生效。自动拾取默认关闭，快速对话可能跳过剧情或误选选项。'))
         rows=(
             ('pickup','自动拾取 · 物品区 F','物品列表旁的 F 键可见时，按 F 连续拾取。'),
             ('dialogue_skip','快速对话 · 空格跳过并点击选项','检测到剧情提示时连续发送空格；出现选项后识别 F 气泡并点击最末一项。'),
@@ -353,17 +370,17 @@ class Assist(QWidget):
         self.info=QLabel('按游戏窗口大小缩放识别区，连续两帧确认后触发。建议使用默认界面缩放。')
         self.info.setWordWrap(True)
         root.addWidget(self.info)
-        root.addWidget(QLabel('长按 Esc 关闭全部。组合操作可能跳过剧情，请只在可控场景开启。'))
         self.watch.status.connect(self.info.setText)
         self.watch.stopAll.connect(self.off)
         self.updateRules()
     def off(self):
-        self.info.setText("辅助已关闭")
         self.watch.enabled=()
-        for check in self.switches.values():
+        for key,check in self.switches.items():
             check.blockSignals(True)
             check.setChecked(False)
             check.blockSignals(False)
+            self.cfg.setValue(f'assist/{key}',0)
+        self.info.setText('辅助已关闭')
     def shutdown(self):
         self.watch.enabled=()
         self.watch.requestInterruption()
@@ -372,5 +389,5 @@ class Assist(QWidget):
         self.watch.enabled=tuple(key for key,check in self.switches.items() if check.isChecked())
         if self.watch.enabled and not self.watch.isRunning():
             self.watch.start()
-        self.info.setText('监听中 · 切回原神测试提示识别' if self.watch.enabled else '已关闭 · 长按 Esc 可紧急关闭')
+        self.info.setText('监听中 · 切回原神测试提示识别' if self.watch.enabled else '已关闭')
 

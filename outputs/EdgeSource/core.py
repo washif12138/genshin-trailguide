@@ -1,7 +1,11 @@
 import cv2 as cv
 import numpy as np
-from math import hypot
+from math import hypot, atan2
 cv.setNumThreads(2)
+
+def caught_up(result):
+    return bool(result and hypot(*result[:2]) <= 9)
+
 
 class Matcher:
     # 两个圆形小地图统一成直径 256 的局部坐标，屏幕右、下为正
@@ -17,6 +21,7 @@ class Matcher:
         return self.sift.detectAndCompute(cv.createCLAHE(2,(6,6)).apply(gray),self.mask)
 
     def match(self,game,video):
+        self.rotation=None
         if self.last is None or not np.array_equal(video,self.last):
             self.v=self.features(video)
             self.last=video.copy()
@@ -35,7 +40,10 @@ class Matcher:
         if n<9 or n<len(a)*.55 or cv.contourArea(cv.convexHull(pts))<1800:return
         if not .68<hypot(*M[0,:2])<1.48:return
         x,y=M@[128,128,1]-128
-        if hypot(x,y)<125:return float(x),float(y),n
+        if hypot(x,y)<125:
+            # 图像 y 轴向下，视频到游戏的正旋转为顺时针。
+            self.rotation=atan2(M[1,0],M[0,0])
+            return float(x),float(y),n
 
 class Policy:
     def __init__(self):

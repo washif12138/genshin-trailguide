@@ -8,9 +8,11 @@ from PySide6.QtWidgets import *
 from PySide6.QtCore import *
 from PySide6.QtGui import *
 from core import Matcher,Policy
+from pause_rules import PauseController
+from rule_panel import RulePanel,PausePages
 from concurrent.futures import ThreadPoolExecutor
 from playback import capture,Parts
-from navigation import logical_rect,game_box,HeadingFilter,Beacon,keep_topmost
+from navigation import logical_rect,game_box,HeadingFilter,Beacon,keep_topmost,TurnFilter,turn_vector,bearing,in_turn_range
 from assist import Assist
 from gamekeys import game_window,privilege
 from keyboard_monitor import KeyboardMonitor
@@ -32,7 +34,9 @@ JS="""(cmd)=>{
  if(!v)return null;
  let s=window.__ggState;
  if(!s||s.v!==v){
- s=window.__ggState={v,id:performance.timeOrigin+performance.now(),rev:0,manual:0,own:false,slow:0};
+ s=window.__ggState={v,id:performance.timeOrigin+performance.now(),rev:0,manual:0,own:false,slow:0,plays:0,seek:0};
+ v.addEventListener('play',()=>s.plays++);
+ v.addEventListener('seeking',()=>s.seek++);
  for(let k of ['seeking','emptied','ended','play'])v.addEventListener(k,()=>{s.own=false;s.rev++});
  for(let k of ['pointerdown','keydown'])document.addEventListener(k,()=>{s.own=false;s.manual++},true);
  }
@@ -56,7 +60,7 @@ JS="""(cmd)=>{
  }
  let r=v.getBoundingClientRect(),z=Math.min(r.width/v.videoWidth,r.height/v.videoHeight);
  let w=v.videoWidth*z,h=v.videoHeight*z;
- return {id,source:[s.id,location.pathname,location.search,v.currentSrc].join("|"),ended:v.ended,seeking:v.seeking,t:v.currentTime,duration:v.duration,paused:v.paused,own:s.own,slow:!!s.slow,
+ return {id,plays:s.plays,seek:s.seek,source:[s.id,location.pathname,location.search,v.currentSrc].join("|"),ended:v.ended,seeking:v.seeking,t:v.currentTime,duration:v.duration,paused:v.paused,own:s.own,slow:!!s.slow,
  ok:!v.ended&&!v.seeking&&v.readyState>=(v.paused?2:3),
  x:r.x+(r.width-w)/2,y:r.y+(r.height-h)/2,w,h};
 }"""
@@ -69,51 +73,16 @@ def game_frame(cap):
     x,y=win.ClientToScreen(h,(0,0))
     return (h,x,y,w,hg),np.asarray(cap.grab((x,y,x+round(w*.26),y+round(hg*.36))))[:,:,:3].copy()
 
-def analyse(matcher,trail,game,video,t):
+def analyse(matcher,trail,game,video,t,view=None):
     result=matcher.match(game,video)
     path=trail.step(game,result,t) if result else []
-    return result,path
+    target=None
+    if view is not None and in_turn_range(result):
+        angle,quality=bearing(*view)
+        if angle is not None:
+            target=(angle,quality,matcher.rotation)
+    return result,path,target
 
-class Transfer:
-    def __init__(self):
-        self.due=None
-        self.held=False
-        self.count=0
-        self.seen=False
-    def observe(self,text,now,paused):
-        hit=bool(re.search('传送(?:到|点|點)', ''.join(text.split())))
-        if hit and not self.seen and not paused and self.due is None and not self.held:
-            self.due=now+5
-        self.seen=hit
-        if paused and not self.held:self.due=None
-        return self.due is not None and now>=self.due and not paused
-    def hold(self):
-        self.held=True
-        self.due=None
-        self.count=0
-    def ready(self,valid):
-        self.count=self.count+1 if valid and self.held else 0
-        return self.count>=3
-
-
-class KeywordPause:
-    """Pause once when a subtitle keyword appears, until the user resumes."""
-    def __init__(self,keyword='镇守'):
-        self.keyword=keyword
-        self.seen=False
-        self.held=False
-    def observe(self,text,paused):
-        hit=self.keyword in ''.join(str(text).split())
-        trigger=hit and not self.seen and not self.held and not paused
-        self.seen=hit
-        return trigger
-    def hold(self):
-        self.held=True
-    def resume(self):
-        self.held=False
-    def reset(self):
-        self.seen=False
-        self.held=False
 
 class Engine(QThread):
     diagnostics=Signal(str)
@@ -131,14 +100,14 @@ class Engine(QThread):
         self.q=queue.Queue()
         self.cc=Captions()
         self.cues=True
-        self.transfer=True
+        self.rules=()
+        self.turn=True
         self.align=True
         self.track=True
         self.videoFps=30
         self.videoWidth=400
         self.compat=False
         self.autopart=True
-        self.pauseZhenshou=True
         self.active=self.auto=False
         self.done=False
         self.boxes=((.33,.31,.18),)*2
@@ -179,8 +148,7 @@ class Engine(QThread):
         self.cc=Captions()
         matcher=Matcher()
         lastCal=lastMatch=-100
-        tp=Transfer()
-        keywordPause=KeywordPause()
+        pauses=PauseController()
         prev=cache=None
         trail=Trail()
         headingFilter=HeadingFilter()
@@ -201,25 +169,32 @@ class Engine(QThread):
             start=clock()
             rect=cue=None
             interval=1/max(8,self.videoFps) if self.active and self.videoWidth else .11
-            if self.active and self.track:interval=min(interval,.05)
+            if self.active and (self.track or self.turn):interval=min(interval,.05)
             try:
                 while not self.q.empty():
                     a=self.q.get_nowait()
                     s=p.evaluate(JS,{})
-                    tp=Transfer()
+                    if a=='distance':
+                        # 切换距离控制时不动字幕暂停的归属、倒计时和冷却。
+                        self.policy=Policy()
+                        if s and not pauses.held and (s['slow'] or s['own']):
+                            self.action('clear',s)
+                        continue
                     if a=='toggle':
                         if not s:
                             self.notice.emit('未找到攻略播放器，请检查 Edge 页面')
                             continue
                         a='play' if s['paused'] else 'manualPause'
-                    if a=='play':
-                        keywordPause.resume()
                     if a in ('play','manualPause','seekback','seekforward'):
-                        tp.seen=True
                         try:r=self.control(a,s) if s else None
                         except Exception:
                             self.notice.emit('播放器未响应，请核对独立 Edge 的攻略页')
                             continue
+                        if r:
+                            pauses.cancel()
+                            if a=='play' and self.active:pauses.manual_resume()
+                            if a=='seekback':pauses.cooldown_until=0
+                            pauses.record(r)
                         label={'play':'播放','manualPause':'暂停','seekback':'后退','seekforward':'前进'}[a]
                         self.notice.emit(f"{label}已确认 · {r['t']:.1f} 秒" if r else (label+'未确认，请检查播放器' if s else '未找到攻略播放器，请检查 Edge 页面'))
                     elif s:self.action('clear',s)
@@ -228,6 +203,8 @@ class Engine(QThread):
                     self.policy=Policy()
                     if a.startswith('https:'):
                         parts=Parts()
+                        pauses=PauseController()
+                        lastKey=None
                         self.cc=Captions()
                         self.ccSignal.emit(None,'等待攻略','',())
                         p.goto(a,wait_until='commit',timeout=15000)
@@ -244,7 +221,8 @@ class Engine(QThread):
                     self.newPart.emit(key)
                     self.cc=Captions()
                     prev=cache=full=job=None
-                    tp=Transfer()
+                    pauses=PauseController()
+                    line,hint='',None
                     lastCal=lastCC=lastMatch=-100
                     if parts.pending==key and s['paused'] and self.autopart and self.q.empty():
                         parts.pending=None
@@ -260,20 +238,8 @@ class Engine(QThread):
                     except Exception:
                         line,hint='',None
                         self.ccSignal.emit(None,'字幕暂时不可用，请重读','',())
-                if (self.pauseZhenshou and keywordPause.observe(line,s['paused'])
-                        and self.q.empty()):
-                    r=self.control('pause',s)
-                    if r:
-                        keywordPause.hold()
-                        s=r
-                        self.notice.emit('字幕识别到“镇守” · 已暂停，请手动播放')
-                    else:
-                        self.notice.emit('“镇守”自动暂停未确认')
                 cue=hint if self.cues else None
                 if prev!=s['id']:
-                    if prev is not None:
-                        tp=Transfer()
-                        tp.seen=True
                     trail=Trail()
                     headingFilter.reset()
                     job=None
@@ -281,26 +247,26 @@ class Engine(QThread):
                     cache=None
                     prev=s['id']
                     if s['slow']:self.action('normal',s)
-                if not self.active or not self.transfer:
-                    tp=Transfer()
-                elif tp.held and (not s['own'] or not s['paused']):
-                    tp=Transfer()
-                    tp.seen=True
-                elif tp.observe(line,clock(),s['paused']) and self.q.empty():
+                was_held=pauses.held
+                rule=pauses.observe(s,line,self.rules,self.active)
+                if was_held and not pauses.held and s['paused'] and s['own']:
+                    # 被禁用的规则不能把手动恢复权交给距离控制。
+                    s=self.action('clear',s) or s
+                if rule and self.q.empty() and self.active and rule in self.rules:
                     r=self.control('pause',s)
                     if r:
-                        tp.hold()
+                        pauses.paused_by_rule(rule,r)
                         s=r
-                        cache=None
+                        cache=job=None
                         self.policy=Policy()
-                        trail=Trail()
-                        headingFilter.reset()
-                        job=None
-                        self.notice.emit('传送暂停已确认 · 等待地图')
+                        if rule.resume=='map_match':
+                            trail=Trail()
+                            headingFilter.reset()
+                        modeLabel='等待地图匹配' if rule.resume=='map_match' else '请手动播放'
+                        self.notice.emit('字幕识别暂停 · '+modeLabel)
                     else:
-                        tp=Transfer()
-                        tp.seen=True
-                        self.notice.emit('传送暂停未确认')
+                        pauses.cancel()
+                        self.notice.emit('字幕识别暂停未确认')
                 width=self.videoWidth if self.active else 0
                 cfg=(width,self.compat)
                 if cfg!=config:
@@ -325,20 +291,21 @@ class Engine(QThread):
                 if self.active:
                     # 视角独立于慢速视频配准，暂停播放或原地转镜头时仍然采样。
                     sample=None
-                    if self.track and start-lastView>=.045:
+                    if (self.track or self.turn) and start-lastView>=.045:
                         sample=game_frame(cap)
+                        sampled_at=clock()
                         viewRect,viewImage=sample
                         viewBox=game_box(viewRect,self.boxes[0])
-                        if viewKey!=(viewRect,viewBox) or start-lastView>.25:
+                        if viewKey!=(viewRect,viewBox) or sampled_at-lastView>.25:
                             headingFilter.reset()
                         viewKey=(viewRect,viewBox)
-                        lastView=start
+                        lastView=sampled_at
                         angle,quality=headingFilter.update(viewImage,viewBox)
-                        self.view.emit(viewRect,angle,quality,start)
+                        self.view.emit(viewRect,angle,quality,sampled_at)
                     if job is not None and job[0].done():
                         future,old,oldRect,at,boxes=job
                         job=None
-                        res,path=future.result()
+                        res,path,target=future.result()
                         rect=oldRect
                         if (not self.q.empty() or old['id']!=s['id'] or old['paused']!=s['paused']
                             or boxes!=self.boxes or start-at>.85 or abs(s['t']-old['t'])>1.3
@@ -374,7 +341,8 @@ class Engine(QThread):
                                     trail=Trail()
                                     headingFilter.reset()
                             game=crop(gi,self.boxes[0])
-                            task=pool.submit(analyse,matcher,trail,game,crop(vi,self.boxes[1]),s['t'])
+                            view=(vi,self.boxes[1]) if self.turn else None
+                            task=pool.submit(analyse,matcher,trail,game,crop(vi,self.boxes[1]),s['t'],view)
                             job=(task,s,rect,start,self.boxes)
                             self.currentRect=rect
                         elif need_frame and getattr(self,'currentRect',None):
@@ -382,33 +350,33 @@ class Engine(QThread):
                         self.msleep(max(1,round((interval-(clock()-start))*1000)))
                         continue
                     valid,cmd=self.policy.check(res,clock(),s['paused'],s['own'],s['slow'])
-                    if keywordPause.held:
-                        cmd=None
-                    if tp.held:
-                        cmd=None
-                        if tp.ready(valid and bool(res)) and self.q.empty() and self.active and self.transfer and end['own']:
-                            r=self.control('resume',end)
-                            tp=Transfer()
-                            tp.seen=True
-                            self.notice.emit('地图已确认 · 继续播放' if r else '恢复未确认 · 请按 ↑')
-                            if r:s=r
-                            else:self.action('clear',end)
-                    elif tp.due is not None:
-                        cmd=None
-                    elif self.auto and cmd and self.active and self.q.empty():
+                    cmd=pauses.command(res,valid,cmd if self.auto else None)
+                    if cmd and self.active and self.q.empty():
                         if cmd in ('pause','resume'):
                             r=self.control(cmd,end)
-                            if r:s=r
+                            if r:
+                                pauses.cancel()
+                                pauses.record(r)
+                                s=r
+                            elif cmd=='resume':
+                                pauses.cancel()
+                                self.action('clear',end)
+                                self.notice.emit('恢复未确认，请按 ↑ 手动播放')
                         else:self.action(cmd,end)
                     if not valid:
                         if s['slow']:self.action('normal',s)
                         raise ValueError('等待匹配 · 靠近攻略位置或重新框选')
                     x,y,n=res
-                    self.nav.emit(rect,(x,y,path,cue))
+                    if end['paused']!=s['paused']:
+                        target=None
+                    self.nav.emit(rect,(x,y,path,cue,target))
                     self.diagnostics.emit(f'{win.GetWindowText(rect[0])[:20]} · 匹配 {n} 点 · 路径 {len(path)} 点')
                     d=math.hypot(x,y)/1.28
                     arrow='●' if d<4 else '→↘↓↙←↖↑↗'[round(math.atan2(y,x)*4/math.pi)%8]
-                    state=('自动暂停' if s['own'] else '已暂停') if s['paused'] else ('减速' if s['slow'] else '播放')
+                    state=('距离暂停' if s['own'] else '已暂停') if s['paused'] else ('减速' if s['slow'] else '播放')
+                    if pauses.protected:state+=' · 等待跟上后恢复自动控制'
+                    elif pauses.held:state='字幕识别暂停 · '+('等待地图' if pauses.held.resume=='map_match' else '请手动播放')
+                    elif pauses.pending:state+=f' · 字幕命中，{max(0,pauses.due-s["t"]):.1f} 秒后暂停'
                     self.status.emit(f'{arrow}   {d:.0f}% 半径   ·   {state}   ·   {n} 点')
                 else:self.status.emit('攻略已连接 · 开始后切回游戏')
             except Exception as e:
@@ -420,8 +388,13 @@ class Engine(QThread):
                     trail=Trail()
                 if not isinstance(e,ValueError) or not str(e).startswith('等待匹配'):
                     self.policy=Policy()
-                tp.count=0
-                self.status.emit('传送暂停 · 等待地图连续匹配' if tp.held else str(e).splitlines()[0][:65] or '等待画面')
+                pauses.count=0
+                message=str(e).splitlines()[0][:65] or '等待画面'
+                if pauses.held:
+                    message='字幕识别暂停 · '+('等待地图连续匹配' if pauses.held.resume=='map_match' else '请手动播放')
+                elif pauses.protected:
+                    message+=' · 手动续播保护中'
+                self.status.emit(message)
                 try:
                     st=p.evaluate(JS,{})
                     if st and st['slow']:self.action('normal',st)
@@ -453,15 +426,31 @@ class Window(QWidget):
             for item in items:l.addWidget(item if isinstance(item,QWidget) else QLabel(item))
             layout.addLayout(l)
         outer=layout
-        self.tabs=QTabWidget()
-        def tab(name):
+        self.resize(965,636)
+        self.menu=QListWidget()
+        self.menu.setObjectName('navigation')
+        self.menu.setFixedWidth(138)
+        self.menu.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tabs=QStackedWidget()
+        self.menu.currentRowChanged.connect(self.tabs.setCurrentIndex)
+        def tab(name,description):
             nonlocal layout
-            if layout is not outer:layout.addStretch()
+            if layout is not outer and not layout.stretch(layout.count()-1):
+                layout.addStretch()
             panel=QWidget()
-            self.tabs.addTab(panel,name)
+            panel.setObjectName('section')
+            self.menu.addItem(name)
+            self.tabs.addWidget(panel)
             layout=QVBoxLayout(panel)
-            layout.setContentsMargins(16,16,16,16)
+            layout.setContentsMargins(20,16,20,16)
             layout.setSpacing(12)
+            title=QLabel(name)
+            title.setObjectName('title')
+            layout.addWidget(title)
+            note=QLabel(description)
+            note.setObjectName('note')
+            note.setWordWrap(True)
+            layout.addWidget(note)
         def remember(box,name,default=True,attr=None):
             def update(value):
                 self.cfg.setValue(name,int(value))
@@ -490,21 +479,24 @@ class Window(QWidget):
         self.modeToggle.toggled.connect(self.applyTheme)
         self.link.returnPressed.connect(self.open)
         row('攻略',self.link,'P',self.part,button('粘贴并打开',self.pasteAndOpen),button('打开 Edge',self.open),self.modeToggle)
-        outer.addWidget(self.tabs)
-        tab('跟跑与校准')
+        body=QHBoxLayout()
+        body.setSpacing(12)
+        body.addWidget(self.menu)
+        body.addWidget(self.tabs,1)
+        outer.addLayout(body,1)
+        tab('首页','打开攻略并开始跟跑。切回游戏后，检查绿色圆圈是否对准两边的小地图。')
         self.track=QCheckBox('带路标记 · 跟随白色视角扇形')
         self.track.setToolTip('按小地图白色扇形的朝向换算带路方向。扇形不清晰时隐藏方向标记，保留小地图轨迹。')
         self.ring=QCheckBox('未匹配时显示校准圈')
         remember(self.track,'track',True,'track')
         remember(self.ring,'ring')
-        row(self.track,self.ring)
+        self.turn=QCheckBox('跟上后提示视角转向')
+        remember(self.turn,'turn',True,'turn')
         self.ccRows=()
         self.ccKey=None
         self.ccLabel=QLabel('在独立 Edge 登录后可重读字幕')
         self.ccLabel.setMinimumWidth(276)
         self.ccToggle=QCheckBox('字幕方位')
-        self.ccToggle.setChecked(True)
-        self.ccToggle.toggled.connect(lambda v:setattr(self.engine,'cues',v))
         self.ccSave=button('导出 SRT',self.exportCC)
         self.ccSave.setEnabled(False)
         remember(self.ccToggle,'ccToggle',True,'cues')
@@ -515,20 +507,12 @@ class Window(QWidget):
             label.setAttribute(Qt.WA_TranslucentBackground)
             label.setAttribute(Qt.WA_ShowWithoutActivating)
             label.setTextFormat(Qt.PlainText)
-        self.tpBox=QCheckBox('传送到 / 传送点 · 5 秒后暂停')
-        self.zhenshouBox=QCheckBox('字幕出现“镇守”时自动暂停，需手动播放')
-        self.alignBox=QCheckBox('30 秒自动校准')
-        for b,field in ((self.tpBox,'transfer'),(self.alignBox,'align')):
-            b.setChecked(True)
-            b.toggled.connect(lambda on,f=field:setattr(self.engine,f,on))
-        self.zhenshouBox.setChecked(bool(int(self.cfg.value('zhenshouPause',1))))
-        self.zhenshouBox.toggled.connect(lambda on:(setattr(self.engine,'pauseZhenshou',on),
-                                                     self.cfg.setValue('zhenshouPause',int(on))))
-        remember(self.tpBox,'tpBox',True,'transfer')
+        self.alignBox=QCheckBox('每 30 秒自动校准')
         remember(self.alignBox,'alignBox',True,'align')
         self.ccText=QLabel('等待播放 · 蓝色箭头为字幕口令')
         self.ccText.setTextFormat(Qt.PlainText)
-        self.ccText.setFixedWidth(760)
+        self.ccText.setWordWrap(True)
+        self.ccText.setMinimumHeight(58)
         self.ccText.setStyleSheet('color:#69ddff;background:#192d3a;padding:7px')
 
         self.engine.ccSignal.connect(self.setCC)
@@ -536,16 +520,26 @@ class Window(QWidget):
         boxes=json.loads(self.cfg.value('boxes2',json.dumps(PRESETS)))
         self.panels=[Preview(b) for b in boxes]
         row(*self.panels)
-        row('点圆心，拖动或滚轮调整半径',self.alignBox,button('恢复预设',self.restore),button('保存校准图',self.export))
-        row('黄线为轨迹，红点为目标，绿圈表示跟上。蓝箭头为字幕方位。虚线圈表示尚未匹配。')
-        tab('视频浮窗')
+        row('点圆心，拖动或滚轮调整半径',button('恢复预设',self.restore),button('保存校准图',self.export))
+        row('黄线为视频轨迹，红点为目标，绿圈表示跟上。蓝箭头为字幕方位。')
+        tab('跟跑设置','控制游戏小地图的校准、路线指引和视角转向。')
+        row(self.alignBox,self.ring)
+        row(self.track)
+        row(self.turn)
+        row('两项可单独开启。距离小于小地图半径的 10% 时，对比游戏与视频的白扇方向。')
+        row('转向提示只显示水平角度。白扇不清晰时，请到高级设置查看识别结果。')
+        tab('视频浮窗','设置游戏内攻略小窗的位置、尺寸、帧率和透明度。')
         self.autopart=QCheckBox('播完后自动进入同一视频的下一 P')
         self.compat=QCheckBox('强制兼容截图')
         remember(self.autopart,'autopart',True,'autopart')
         remember(self.compat,'forceCapture',False,'compat')
-        row(self.autopart,self.compat)
+        row(self.autopart)
         self.beacon=Beacon()
         self.viewSample=self.navTarget=None
+        self.turnFilter=TurnFilter()
+        self.turnTarget=None
+        self.turnStatus=''
+        self.turn.toggled.connect(self.resetTurn)
         self.engine.view.connect(self.updateView)
         self.track.toggled.connect(self.refreshBeacon)
         self.pip=QLabel(None,FLAGS)
@@ -575,7 +569,8 @@ class Window(QWidget):
         row('视频窗',self.corner,'宽度',self.sizeBox,'目标帧率',self.fpsBox)
         row('自定义水平位置',self.pipX,'垂直位置',self.pipY)
         self.runBtn=button('开始跟跑',self.toggle)
-        self.check=QCheckBox('自动减速和暂停 / 恢复')
+        self.check=QCheckBox('根据跟跑距离自动减速、暂停和恢复视频')
+        remember(self.check,'distanceControl',False,'auto')
         self.check.toggled.connect(self.sync)
         self.runBtn.setStyleSheet('background:#65e8c1;color:#102631')
         self.label=QLabel('等待打开攻略   ·   距离按小地图半径显示')
@@ -590,16 +585,25 @@ class Window(QWidget):
         self.pip.setWindowOpacity(self.alpha.value()/100)
         self.alpha.valueChanged.connect(self.videoAlpha)
         row('视频窗不透明度',self.alpha,button('同步到字幕和状态框',self.shareAlpha))
-        row('宽度按屏幕逻辑像素设置，高度随视频比例调整。实际帧率见诊断页。')
-        row('取帧异常时试用兼容截图，并保持独立 Edge 的播放器完整可见。')
-        tab('字幕与外观')
+        row('宽度按屏幕逻辑像素设置，高度随视频比例调整。实际帧率见高级设置。')
+        tab('字幕设置','查看当前分 P 的字幕，调整游戏内字幕和识别状态框的样式。')
         row(self.ccLabel,self.ccToggle,button('重读字幕',self.retryCC),self.ccSave)
         row(self.ccText)
-        row(self.tpBox,self.zhenshouBox,button('字幕与状态框 · 外观和位置',self.editStyle))
-        row('传送暂停后，连续确认地图位置才会恢复播放。手动暂停始终优先。')
+        row(button('字幕与状态框 · 外观和位置',self.editStyle))
+        tab('暂停设置','两项可单独开启。手动继续播放后，程序会等你再次跟上才恢复这两项功能。')
+        self.subtitlePause=QCheckBox('使用已勾选的字幕规则组')
+        remember(self.subtitlePause,'subtitlePauseEnabled',True)
+        self.rulePanel=RulePanel(self.cfg)
+        self.rulePanel.changed.connect(self.setRules)
+        self.subtitlePause.toggled.connect(self.rulePanel.publish)
+        self.rulePanel.publish()
+        self.pausePages=PausePages(self.check,self.subtitlePause,self.rulePanel)
+        layout.addWidget(self.pausePages,1)
+        self.menu.currentRowChanged.connect(lambda _:self.pausePages.setCurrentIndex(0))
+        tab('游戏辅助','在游戏中按住 Esc 满 2 秒，可关闭本页的全部辅助。')
         self.assist=Assist(self.cfg)
-        self.tabs.addTab(self.assist,'游戏辅助')
-        tab('按键与诊断')
+        layout.addWidget(self.assist)
+        tab('快捷键','方向键仅在攻略已连接且原神处于前台时生效。')
         self.hot=QCheckBox('BGI 键盘监听 · ← 快退 · → 快进 · ↑ 播放 / 暂停 · ↓ 显示 / 隐藏视频')
         self.hot.toggled.connect(lambda b:self.cfg.setValue('bgiGuideKeys',int(b)))
         self.hot.setChecked(bool(int(self.cfg.value('bgiGuideKeys',1))))
@@ -625,6 +629,13 @@ class Window(QWidget):
         row(self.keyState,self.feedback)
         self.lastGame=QLabel(f'助手{self.ownLevel} · 尚未识别到原神前台')
         row(self.lastGame)
+        row('按键无响应时检查助手与游戏权限是否一致。')
+        tab('高级设置','查看最近一次采集和识别结果，排查黑屏、地图定位及白扇识别问题。')
+        row(self.compat)
+        row('取帧异常时试用兼容截图，并保持独立 Edge 的播放器完整可见。')
+        self.angleInfo=QLabel('跟上后显示双方的白扇角度与转向建议' if self.turn.isChecked() else '转向提示已关闭')
+        self.angleInfo.setWordWrap(True)
+        row(self.angleInfo)
         self.diag=QLabel('等待采样 · 在跟跑状态切回原神，随后回到此页查看上次采集')
         self.diag.setWordWrap(True)
         self.diag.setTextFormat(Qt.PlainText)
@@ -638,10 +649,16 @@ class Window(QWidget):
         self.lastMatchInfo.setWordWrap(True)
         row(self.lastMatchInfo)
         row('全黑请切换无边框窗口。看见虚线圈时请核对两边的圆心、半径和地图位置。')
-        row('按键无响应时检查助手与游戏权限是否一致。')
+        tab('关于','行迹 TrailGuide   /   Windows 原神攻略跟跑工具')
+        row('独立 Edge 播放攻略，对照两侧小地图显示路线、字幕和视角提示。')
+        row('本项目完全由 AI 通过纯 Vibe Coding 生成。')
+        row('作者没有长期维护该项目所需的技术和精力。')
+        row(button('打开 GitHub 项目主页',lambda:QDesktopServices.openUrl(
+            QUrl('https://github.com/washif12138/genshin-trailguide'))))
         layout.addStretch()
+        self.menu.setCurrentRow(0)
         layout=outer
-        row(self.runBtn,button('播放 / 暂停',lambda:self.engine.hotCommand('toggle')),self.check)
+        row(self.runBtn,button('播放 / 暂停',lambda:self.engine.hotCommand('toggle')))
         row(self.label)
         self.noticeUntil=0
         self.applyStyle()
@@ -652,6 +669,8 @@ class Window(QWidget):
         self.watch=QTimer(self)
         self.watch.setSingleShot(True)
         self.watch.timeout.connect(lambda:self.overlay.hide())
+    def setRules(self,rules):
+        self.engine.rules=rules if self.subtitlePause.isChecked() else ()
     def configureVideo(self,*_):
         i=self.corner.currentIndex()
         self.cfg.setValue('pipCorner',i)
@@ -678,9 +697,21 @@ class Window(QWidget):
             preview='#e6edf2'
         QApplication.instance().setStyleSheet(
             f'QWidget{{background:{bg};color:{fg};font:14px "Microsoft YaHei"}}'
-            f'QTabWidget::pane{{background:{panel};border:1px solid {selected}}}'
-            f'QTabBar::tab{{padding:10px 16px;color:{muted};background:{field}}}'
-            f'QTabBar::tab:selected{{color:{accent};background:{selected};border-bottom:2px solid {accent}}}'
+            f'QWidget#section,QListWidget#navigation{{background:{panel};border:1px solid {selected};border-radius:10px}}'
+            f'QListWidget#navigation{{padding:5px;outline:none}}'
+            f'QListWidget#navigation::item{{padding:10px 12px;border-radius:6px;color:{muted}}}'
+            f'QListWidget#navigation::item:selected{{color:{accent};background:{selected};font-weight:bold}}'
+            f'QLabel,QCheckBox,Assist,RulePanel,QSlider{{background:transparent}}'
+            f'QLabel#title{{font:bold 21px "Microsoft YaHei";color:{fg}}} QLabel#note{{color:{muted}}}'
+            f'QWidget#pausePages,QWidget#pausePages > QWidget{{background:transparent}}'
+            f'QFrame#pauseCard{{background:{panel};border:1px solid {selected};border-radius:9px}}'
+            f'QLabel#sectionTitle{{font:bold 16px "Microsoft YaHei";color:{accent}}}'
+            f'QPlainTextEdit,QTextBrowser,QListWidget{{background:{field};color:{fg};border:1px solid {selected};border-radius:6px;padding:6px}}'
+            f'QListWidget::item{{padding:5px}} QListWidget::item:selected{{background:{selected};color:{fg}}}'
+            f'QPushButton:disabled,QCheckBox:disabled{{color:{muted}}}'
+            f'QCheckBox::indicator{{width:14px;height:14px;border:1px solid {muted};border-radius:4px;background:{field}}}'
+            f'QCheckBox::indicator:checked{{background:{accent};border:1px solid {accent}}}'
+            f'QCheckBox::indicator:disabled{{background:{field};border:1px solid {selected}}}'
             f'QCheckBox{{spacing:8px}} QComboBox,QLineEdit,QSpinBox{{background:{field};color:{fg};padding:8px;border:1px solid {selected};border-radius:6px}}'
             f'QPushButton{{background:{field};color:{accent};padding:9px;border:1px solid {selected};border-radius:6px;font-weight:bold}}'
             f'QPushButton:hover{{background:{selected}}} Preview{{background:{preview};border-radius:8px}}'
@@ -827,22 +858,53 @@ class Window(QWidget):
     def updateView(self,rect,angle,quality,at):
         self.viewSample=(rect,angle,quality,at)
         self.refreshBeacon()
+    def resetTurn(self):
+        self.turnFilter=TurnFilter()
+        self.turnTarget=None
+        self.turnStatus=''
+        self.angleInfo.setText('等待两侧地图匹配' if self.turn.isChecked() else '转向提示已关闭')
+        self.refreshBeacon()
     def refreshBeacon(self):
-        if not (self.track.isChecked() and self.engine.active and self.hud and self.freshView()):
+        self.turnStatus=''
+        if not (self.engine.active and self.hud and self.freshView()):
             return self.beacon.hide()
         rect,data,_=self.navTarget
         if rect[0]!=win.GetForegroundWindow():return self.beacon.hide()
-        angle, quality = self.viewSample[1:3]
-        self.beacon.guide(logical_rect(rect), (*data, angle, quality))
-        if angle is not None:
-            self.hudInfo.setText(
-                f'白扇方向 {round(math.degrees(angle)) % 360}° · 置信度 {quality:.0%} · 相对路线提示已更新'
-            )
+        angle,quality=self.viewSample[1:3]
+        turning=self.turn.isChecked() and in_turn_range(data)
+        if turning:
+            raw=data[4] if len(data)>4 else None
+            tip=turn_vector(angle,quality,self.turnTarget)
+            if tip:
+                self.turnStatus=tip[1]
+            elif angle is None or quality<.45:
+                self.turnStatus='等待游戏白扇'
+            elif not raw or raw[1]<.45:
+                self.turnStatus='等待视频白扇'
+            else:
+                self.turnStatus='确认视频朝向'
+            def degrees(a):
+                return '未识别' if a is None else f'{round(math.degrees(a))%360}°'
+            video=degrees(raw[0]) + f' ({raw[1]:.0%})' if raw else '未识别'
+            rotation=f'{math.degrees(raw[2]):+.1f}°' if raw else '—'
+            self.angleInfo.setText(f'玩家 {degrees(angle)} ({quality:.0%}) · 视频 {video} · 地图旋转 {rotation} · {self.turnStatus}')
+        elif self.turn.isChecked():
+            self.angleInfo.setText('转向提示 · 等待小地图匹配' if data[0] is None else
+                f'转向提示 · 距离 {math.hypot(*data[:2])/1.28:.1f}% 半径，进入 10% 以内时显示')
+        if not turning and not self.track.isChecked():
+            return self.beacon.hide()
+        self.beacon.guide(logical_rect(rect), (*data[:4],angle,quality),turning,self.turnTarget)
     def paintMap(self,rect,data):
         if not data or not self.engine.active or not self.hud or rect[0]!=win.GetForegroundWindow():
             self.navTarget=None
+            self.turnStatus=''
+            self.turnFilter=TurnFilter()
+            self.turnTarget=None
             self.beacon.hide()
             return self.radar.hide()
+        if self.navTarget is None or self.navTarget[0]!=rect:
+            self.turnFilter=TurnFilter()
+        self.turnTarget=self.turnFilter.update(data[4] if len(data)>4 else None,clock())
         self.navTarget=(rect,data,clock())
         self.refreshBeacon()
         rect=logical_rect(rect)
@@ -861,7 +923,7 @@ class Window(QWidget):
         top=keep_topmost(self.radar)
         state='已请求置顶' if top else '置顶失败'
         detail='地图尚未匹配 · 请检查两边框选' if data[0] is None else f'路径 {len(data[2])} 点'
-        if self.track.isChecked():
+        if self.track.isChecked() or self.turn.isChecked():
             if self.freshView() and self.viewSample[1] is not None:
                 detail+=f' · 白扇 {round(math.degrees(self.viewSample[1]))%360}°（上为 0°，顺时针）'
             else:detail+=' · 白扇不清晰，已隐藏方向'
@@ -910,9 +972,11 @@ class Window(QWidget):
         if not self.engine.active:self.overlay.hide()
     def sync(self,b):
         self.engine.auto=b
-        self.engine.q.put('reset')
+        if self.engine.isRunning():self.engine.q.put('distance')
     def showStatus(self,t):
         if clock()<self.noticeUntil:return
+        if self.turnStatus and self.freshView() and '半径' in t:
+            t+=' · '+self.turnStatus
         self.label.setText(t)
         if self.engine.active and '请切回原神' not in t:self.lastMatchInfo.setText('上次状态   '+t)
         if self.engine.active and self.hud and self.gameID==win.GetForegroundWindow():
