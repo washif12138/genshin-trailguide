@@ -43,6 +43,8 @@
 运行测试：
 
     python -m pytest outputs/EdgeSource -q
+    
+或者直接把本项目链接发给work Buddy，让它帮你编译成可用的exe
 
 ## 构建
 
@@ -50,6 +52,16 @@
 
     python -m PyInstaller --noconfirm work/GuideEdgeBGI-Next.spec
     python -m PyInstaller --noconfirm work/GuideEdgeBGI-Portable-Next.spec
+
+## 更新计划
+
+行迹待更新事项：1.自动拾取关闭逻辑太sb了
+2.增加字幕暂停匹配词（根据他们常表达方式进一步适配影月月和穿山甲的视频）
+3.增加字幕暂停自定义匹配词
+4.进一步增加自动拾取的屏蔽图标
+5.字幕暂停要加冷却时间（以视频时间为冷却时间）
+6.自动暂停逻辑优化（主要是手动继续后的情形优化）
+7.优化设置分类逻辑8.转向提示
 
 ## 已知限制
 
